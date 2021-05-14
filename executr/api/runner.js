@@ -1,25 +1,10 @@
 const express = require('express');
+const axios = require('axios');
 require('dotenv').config();
-
 const api = express();
 const port = process.env.EXECUTR_PORT || 6969;
+const executr = require('./execute');
 
-const executr = require('./execute')
-
-function validate(username, token){
-    var xhr = new XMLHttpRequest();
-    var url = `${process.env.DATABASR_HOST}/validate`;
-    xhr.open("POST", url, true);
-    xhr.setRequestHeader("Content-Type", "application/json");
-    xhr.onreadystatechange = function () {
-        if (xhr.readyState === 4 && xhr.status === 200) {
-            var response = JSON.parse(xhr.responseText);
-        }
-    };
-
-    xhr.send(JSON.stringify({username: `${username}`, token: `${token}`}));
-    return response;
-}
 
 api.use(express.json());
 
@@ -30,7 +15,7 @@ api.listen(
     }
 )
 
-api.post('/run',(req, res) =>{
+api.post('/run',async (req, res) =>{
     const { username } = req.body;
     const { token } = req.body;
 
@@ -45,26 +30,38 @@ api.post('/run',(req, res) =>{
         })
     }
 
-    let validator = validate(username,token);
+    try {
+        const response = await axios.post(`http://${process.env.DATABASR_HOST}:${process.env.DATABASR_PORT}/validate`, 
+        { username: `${username}` ,token: `${token}` }, {
+            timeout: 3000,
+            headers: {
+            'Content-Type': 'application/json'
+            }
+        });
 
-    if(!validator.isTeacher){
-        res.status(420).send({
-            message: "only teachers can execute code!"
-        })
+        if(response.data.json.valid){
+            if(response.data.json.isTeacher){
+                try {
+                    // run code
+                    let program = instruct(code,lang,args,input);
+                    result = executr.execute(program);
+                    
+                    res.status(200).send({
+                        message: "succesfully run!",
+                        result: result
+                    })
+    
+                } catch(error) {
+                    res.status(400).send({
+                        message: "error while running!",
+                        result: outstruct("","executr runtime error!")
+                    })
+                }
+            }
+        } 
+        
+        res.data.headers['Content-Type']; // 'application/json;charset=utf-8',    
+    } catch (error){
+        console.log("[EXECUTR] - CANNOT CONNECT TO DATABASR");
     }
-
-    if(validator.isTeacher && validator.valid){
-        let program = executr.instruct(lang,code,args,input);
-        let executed = executr.execute(program);
-        res.status(200).send({
-            lang: `${program.lang}`,
-            errors: `${executed.errors}`,
-            output: `${executed.output}`
-        })
-    }
-
-    res.status(420).send({
-        message: "error! invalid token"
-    })
-
 });
