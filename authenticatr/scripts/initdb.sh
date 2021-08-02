@@ -18,5 +18,5 @@ psql -v ON_ERROR_STOP=1 -h localhost -p 5432 -U postgres <<-EOSQL
     );
 
     GRANT SELECT,INSERT,UPDATE,DELETE ON users TO admin;
-    GRANT SELECT ON users TO ADMIN;
+    GRANT SELECT ON users TO useracc;
 EOSQL
