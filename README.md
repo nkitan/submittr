@@ -20,3 +20,7 @@ this starts up all services and starts apis
   * /auth - authentication apis
   * /dbsr - assignment data api
   * /exec - code execution api
+
+## License
+
+MIT — see [LICENSE](LICENSE).
