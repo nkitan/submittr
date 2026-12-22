@@ -1,25 +1,43 @@
 # submittr
-a monorepo for the microservice based assignment management engine with cloud based code execution system - submittr
 
+Unified assignment management and code execution backend built with **Bun**, **TypeScript**, and **SQLite (`bun:sqlite` WAL mode)**.
 
-## building submittr
-1. clone the repository
-  > git clone https://github.com/nkitan/submittr
-2. cd into submittr
-  > cd submittr
-3. build docker stack
-  > docker compose build
+## Features
 
-## usage
-1. start stack
-  > docker compose up
+- **Auth (`/auth/*`)**: One-time bootstrap admin, argon2id password hashing, HS256 JWT access tokens, revocable refresh tokens in SQLite, strict RBAC (`admin`, `teacher`, `student`)
+- **Assignments & Submissions (`/dbsr/*`)**: Create/list assignments, enforce deadlines, validate safe filenames, upsert student submissions, teacher grading with feedback
+- **Code Execution (`/exec/*`)**: Runtime listing and timeout-bounded snippet execution (`javascript`, `typescript`, `python`), gated behind `SUBMITTR_ENABLE_EXEC=true`
+- **Security**: Zero hardcoded secrets, parameterized SQL queries, SSRF URL validator, safe filename enforcement, no `curl` subprocesses
 
-this starts up all services and starts apis
+## Quick Start
 
-### API's
-  * /auth - authentication apis
-  * /dbsr - assignment data api
-  * /exec - code execution api
+Requires [Bun](https://bun.sh/) >= 1.2.
+
+```bash
+bun install
+SUBMITTR_JWT_SECRET="$(openssl rand -hex 32)" bun run dev
+```
+
+Or with Docker Compose:
+
+```bash
+SUBMITTR_JWT_SECRET="$(openssl rand -hex 32)" docker compose up --build
+```
+
+## Commands
+
+```bash
+bun run dev        # Watch mode API server on :6969
+bun run typecheck  # Strict TypeScript check
+bun test           # Run core + end-to-end API tests
+bun run verify     # Validate layout, docs frontmatter, scripts, links
+```
+
+## Docs
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- [docs/API.md](docs/API.md)
+- [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md)
 
 ## License
 
