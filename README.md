@@ -33,6 +33,20 @@ bun test           # Run core + end-to-end API tests
 bun run verify     # Validate layout, docs frontmatter, scripts, links
 ```
 
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `PORT` | `6969` | Listen port (`0` picks an ephemeral port) |
+| `SUBMITTR_DB_PATH` | `./data/submittr.db` | SQLite database path |
+| `SUBMITTR_JWT_SECRET` | ephemeral random | HS256 signing key; set a stable 32+ char secret in production |
+| `SUBMITTR_ACCESS_TTL` | `3600` | Access token lifetime in seconds |
+| `SUBMITTR_REFRESH_TTL` | `604800` | Refresh token/cookie lifetime in seconds |
+| `SUBMITTR_CORS_ORIGIN` | `http://localhost:5173` | Allowed browser origin |
+| `SUBMITTR_ADMIN_BOOTSTRAP_TOKEN` | empty | Required `x-bootstrap-token` for first admin creation |
+| `SUBMITTR_ENABLE_EXEC` | `false` | Enables `/exec/execute` (use only in an isolated container) |
+| `SUBMITTR_SECURE_COOKIES` | `false` | Adds `Secure` to refresh cookies (enable behind HTTPS) |
+
 ## Docs
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
