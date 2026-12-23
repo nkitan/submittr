@@ -13,6 +13,8 @@ for entry in "$ROOT_DIR"/*; do
   name="$(basename "$entry")"
   case "$name" in
     AGENTS.md|README.md|LICENSE|Dockerfile|docker-compose.yml|package.json|bun.lock|bun.lockb|tsconfig.json|packages|docs|scripts|node_modules|data|dist) ;;
+    # Local-only, gitignored leftovers from the pre-2.0 services.
+    auth.env|authenticatr|databasr) ;;
     *) fail "Unexpected root entry: $name" ;;
   esac
 done

@@ -22,6 +22,8 @@ export class SubmittrStore {
     }
     this.db = new Database(dbPath, { create: true });
     this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA synchronous = NORMAL;');
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
   }
@@ -69,6 +71,9 @@ export class SubmittrStore {
         FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE,
         FOREIGN KEY (student_id) REFERENCES users(id) ON DELETE CASCADE
       );
+
+      CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
+      CREATE INDEX IF NOT EXISTS idx_submissions_assignment ON submissions(assignment_id);
     `);
   }
 
@@ -91,6 +96,27 @@ export class SubmittrStore {
       )
       .run(id, username, passwordHash, role, JSON.stringify(classes), createdAt);
     return { id, username, role, classes, createdAt };
+  }
+
+  /**
+   * Atomically create the first admin account. Returns null when a user already
+   * exists so concurrent `/auth/bootstrap` requests cannot both succeed.
+   */
+  bootstrapAdmin(username: string, passwordHash: string): UserRecord | null {
+    const run = this.db.transaction((name: string, hash: string): UserRecord | null => {
+      const row = this.db.query('SELECT COUNT(*) AS count FROM users').get() as { count: number };
+      if (row.count > 0) return null;
+      const id = crypto.randomUUID();
+      const createdAt = new Date().toISOString();
+      const classes: readonly string[] = [];
+      this.db
+        .query(
+          'INSERT INTO users (id, username, password_hash, role, classes_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(id, name, hash, 'admin', JSON.stringify(classes), createdAt);
+      return { id, username: name, role: 'admin', classes, createdAt };
+    });
+    return run(username, passwordHash);
   }
 
   findUserByUsername(username: string): StoredUser | null {
@@ -162,6 +188,8 @@ export class SubmittrStore {
   }
 
   saveRefreshToken(token: string, userId: string, expiresAt: number): void {
+    const now = Math.floor(Date.now() / 1000);
+    this.db.query('DELETE FROM refresh_tokens WHERE expires_at <= ?').run(now);
     this.db
       .query('INSERT OR REPLACE INTO refresh_tokens (token, user_id, expires_at) VALUES (?, ?, ?)')
       .run(token, userId, expiresAt);
@@ -289,7 +317,10 @@ export class SubmittrStore {
         `INSERT INTO submissions (id, assignment_id, student_id, files_json, grade, feedback, submitted_at)
          VALUES (?, ?, ?, ?, NULL, NULL, ?)
          ON CONFLICT(assignment_id, student_id)
-         DO UPDATE SET files_json = excluded.files_json, submitted_at = excluded.submitted_at`,
+         DO UPDATE SET files_json = excluded.files_json,
+                       submitted_at = excluded.submitted_at,
+                       grade = NULL,
+                       feedback = NULL`,
       )
       .run(id, assignmentId, studentId, JSON.stringify(files), submittedAt);
     return {

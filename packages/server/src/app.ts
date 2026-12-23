@@ -6,7 +6,12 @@ import {
 } from '../../core/src/crypto';
 import type { AuthTokenPayload } from '../../core/src/types';
 import {
+  LIMITS,
+  isValidAssignmentTitle,
+  isValidDescription,
+  isValidGrade,
   isValidIsoDate,
+  isValidMaxMarks,
   isValidPassword,
   isValidRole,
   isValidStringArray,
@@ -14,7 +19,7 @@ import {
   validateSubmissionFiles,
 } from '../../core/src/validation';
 import type { SubmittrStore } from './db';
-import { executeSnippet, SUPPORTED_RUNTIMES } from './executor';
+import { executeSnippet, MAX_STDIN_BYTES, SUPPORTED_RUNTIMES } from './executor';
 
 export interface ServerConfig {
   readonly jwtSecret: string;
@@ -23,6 +28,31 @@ export interface ServerConfig {
   readonly corsOrigin: string;
   readonly adminBootstrapToken: string;
   readonly enableExec: boolean;
+  readonly secureCookies?: boolean;
+}
+
+const MAX_JSON_BYTES = 5 * 1024 * 1024;
+
+class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function corsHeaders(corsOrigin: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    'access-control-allow-origin': corsOrigin,
+    'access-control-allow-headers': 'content-type, authorization, x-bootstrap-token',
+    'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    'x-content-type-options': 'nosniff',
+  };
+  if (corsOrigin !== '*') {
+    headers['access-control-allow-credentials'] = 'true';
+  }
+  return headers;
 }
 
 function jsonResponse(
@@ -35,37 +65,63 @@ function jsonResponse(
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
-      'access-control-allow-origin': corsOrigin,
-      'access-control-allow-credentials': 'true',
-      'access-control-allow-headers': 'content-type, authorization, x-bootstrap-token',
-      'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-      'x-content-type-options': 'nosniff',
+      ...corsHeaders(corsOrigin),
       ...extraHeaders,
     },
   });
 }
 
-function extractBearerOrCookie(req: Request, cookieName: string): string | null {
-  if (cookieName === 'token') {
-    const auth = req.headers.get('authorization');
-    if (auth && auth.toLowerCase().startsWith('bearer ')) {
-      return auth.slice(7).trim();
-    }
-  }
+function extractBearer(req: Request): string | null {
+  const auth = req.headers.get('authorization');
+  if (!auth || !auth.toLowerCase().startsWith('bearer ')) return null;
+  const token = auth.slice(7).trim();
+  return token.length > 0 ? token : null;
+}
+
+function extractCookie(req: Request, cookieName: string): string | null {
   const rawCookie = req.headers.get('cookie');
   if (!rawCookie) return null;
   for (const part of rawCookie.split(';')) {
-    const [k, ...rest] = part.trim().split('=');
-    if (k === cookieName) {
-      return decodeURIComponent(rest.join('='));
+    const [rawKey, ...rest] = part.trim().split('=');
+    if (rawKey !== cookieName) continue;
+    const rawValue = rest.join('=');
+    try {
+      const decoded = decodeURIComponent(rawValue);
+      return decoded.length > 0 ? decoded : null;
+    } catch {
+      return null;
     }
   }
   return null;
 }
 
+function refreshCookie(token: string, maxAgeSeconds: number, secure: boolean): string {
+  const maxAge = Math.max(0, Math.floor(maxAgeSeconds));
+  return `refreshToken=${token}; HttpOnly; SameSite=Strict; Path=/auth; Max-Age=${maxAge}${
+    secure ? '; Secure' : ''
+  }`;
+}
+
 async function readJson(req: Request): Promise<Record<string, unknown> | null> {
+  const contentLength = req.headers.get('content-length');
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > MAX_JSON_BYTES) {
+      throw new HttpError(413, 'request body too large');
+    }
+  }
+  let text: string;
   try {
-    const parsed: unknown = await req.json();
+    text = await req.text();
+  } catch {
+    return null;
+  }
+  if (Buffer.byteLength(text, 'utf8') > MAX_JSON_BYTES) {
+    throw new HttpError(413, 'request body too large');
+  }
+  if (!text.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     return parsed as Record<string, unknown>;
   } catch {
@@ -73,25 +129,34 @@ async function readJson(req: Request): Promise<Record<string, unknown> | null> {
   }
 }
 
+function isUniqueConstraintError(error: unknown): boolean {
+  return error instanceof Error && /unique constraint/i.test(error.message);
+}
+
 export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
+  const secureCookies = config.secureCookies === true;
   const ok = (data: unknown, status = 200, headers?: Record<string, string>) =>
     jsonResponse(data, status, config.corsOrigin, headers);
   const err = (message: string, status: number) =>
     jsonResponse({ error: message }, status, config.corsOrigin);
 
+  let dummyHashPromise: Promise<string> | null = null;
+  const getDummyHash = (): Promise<string> =>
+    (dummyHashPromise ??= hashPassword('submittr-invalid-login-placeholder'));
+
   async function requireAuth(req: Request): Promise<AuthTokenPayload | null> {
-    const token = extractBearerOrCookie(req, 'token');
+    const token = extractBearer(req);
     if (!token) return null;
     return verifyJwt(token, config.jwtSecret);
   }
 
-  return async function handleRequest(req: Request): Promise<Response> {
+  async function route(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const { pathname } = url;
     const method = req.method.toUpperCase();
 
     if (method === 'OPTIONS') {
-      return ok({}, 204);
+      return new Response(null, { status: 204, headers: corsHeaders(config.corsOrigin) });
     }
 
     if (pathname === '/health' && method === 'GET') {
@@ -114,7 +179,10 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
         return err('invalid username or password (min 8 chars)', 400);
       }
       const hash = await hashPassword(body.password);
-      const user = store.createUser(body.username, hash, 'admin', []);
+      const user = store.bootstrapAdmin(body.username, hash);
+      if (!user) {
+        return err('admin already bootstrapped', 409);
+      }
       const accessToken = await signJwt(
         { sub: user.id, username: user.username, role: user.role },
         config.jwtSecret,
@@ -128,8 +196,16 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
       if (!body || !isValidUsername(body.username) || typeof body.password !== 'string') {
         return err('username and password are required', 400);
       }
+      if (body.password.length > LIMITS.passwordMax) {
+        return err('invalid credentials', 401);
+      }
       const user = store.findUserByUsername(body.username);
-      if (!user || !(await verifyPassword(body.password, user.passwordHash))) {
+      if (!user) {
+        // Burn comparable argon2 work so unknown-user and bad-password timings match.
+        await verifyPassword(body.password, await getDummyHash());
+        return err('invalid credentials', 401);
+      }
+      if (!(await verifyPassword(body.password, user.passwordHash))) {
         return err('invalid credentials', 401);
       }
 
@@ -149,13 +225,15 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
         classes: user.classes,
         createdAt: user.createdAt,
       };
-      return ok({ user: safeUser, token: accessToken, expiresIn: config.accessTtlSeconds }, 200, {
-        'set-cookie': `refreshToken=${refreshToken}; HttpOnly; SameSite=Strict; Path=/auth; Max-Age=${config.refreshTtlSeconds}`,
-      });
+      return ok(
+        { user: safeUser, token: accessToken, expiresIn: config.accessTtlSeconds },
+        200,
+        { 'set-cookie': refreshCookie(refreshToken, config.refreshTtlSeconds, secureCookies) },
+      );
     }
 
     if (pathname === '/auth/refresh' && method === 'POST') {
-      const refreshToken = extractBearerOrCookie(req, 'refreshToken');
+      const refreshToken = extractCookie(req, 'refreshToken');
       if (!refreshToken) return err('missing refresh token', 401);
       const record = store.getRefreshToken(refreshToken);
       const now = Math.floor(Date.now() / 1000);
@@ -164,20 +242,31 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
         return err('invalid or expired refresh token', 401);
       }
       const user = store.findUserById(record.userId);
-      if (!user) return err('user not found', 401);
+      if (!user) {
+        store.revokeRefreshToken(refreshToken);
+        return err('user not found', 401);
+      }
       const token = await signJwt(
         { sub: user.id, username: user.username, role: user.role },
         config.jwtSecret,
         config.accessTtlSeconds,
       );
-      return ok({ token, user, expiresIn: config.accessTtlSeconds });
+      const rotated = crypto.randomUUID() + crypto.randomUUID();
+      const rotatedExp = now + config.refreshTtlSeconds;
+      store.revokeRefreshToken(refreshToken);
+      store.saveRefreshToken(rotated, user.id, rotatedExp);
+      return ok(
+        { token, user, expiresIn: config.accessTtlSeconds },
+        200,
+        { 'set-cookie': refreshCookie(rotated, config.refreshTtlSeconds, secureCookies) },
+      );
     }
 
     if (pathname === '/auth/logout' && method === 'POST') {
-      const refreshToken = extractBearerOrCookie(req, 'refreshToken');
+      const refreshToken = extractCookie(req, 'refreshToken');
       if (refreshToken) store.revokeRefreshToken(refreshToken);
       return ok({ message: 'logged out' }, 200, {
-        'set-cookie': 'refreshToken=; HttpOnly; SameSite=Strict; Path=/auth; Max-Age=0',
+        'set-cookie': refreshCookie('', 0, secureCookies),
       });
     }
 
@@ -195,13 +284,23 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
       ) {
         return err('valid username, password (min 8 chars), and role required', 400);
       }
-      const classes = isValidStringArray(body.classes) ? body.classes : [];
+      const classes = body.classes === undefined ? [] : body.classes;
+      if (!isValidStringArray(classes)) {
+        return err('classes must be an array of non-empty strings', 400);
+      }
       if (store.findUserByUsername(body.username)) {
         return err('username already exists', 409);
       }
       const hash = await hashPassword(body.password);
-      const user = store.createUser(body.username, hash, body.role, classes);
-      return ok({ user }, 201);
+      try {
+        const user = store.createUser(body.username, hash, body.role, classes);
+        return ok({ user }, 201);
+      } catch (error) {
+        if (isUniqueConstraintError(error)) {
+          return err('username already exists', 409);
+        }
+        throw error;
+      }
     }
 
     if (pathname === '/auth/verify' && method === 'GET') {
@@ -227,7 +326,13 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
     if (pathname === '/dbsr/users/classes' && method === 'PATCH') {
       if (session.role === 'student') return err('forbidden', 403);
       const body = await readJson(req);
-      if (!body || typeof body.userId !== 'string' || !isValidStringArray(body.classes)) {
+      if (
+        !body ||
+        typeof body.userId !== 'string' ||
+        body.userId.length === 0 ||
+        body.userId.length > 128 ||
+        !isValidStringArray(body.classes)
+      ) {
         return err('userId and classes[] are required', 400);
       }
       const updated = store.updateUserClasses(body.userId, body.classes);
@@ -243,13 +348,12 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
       const body = await readJson(req);
       if (
         !body ||
-        typeof body.title !== 'string' ||
-        body.title.trim().length < 2 ||
-        typeof body.description !== 'string' ||
+        !isValidAssignmentTitle(body.title) ||
+        !isValidDescription(body.description) ||
         !isValidStringArray(body.classes) ||
-        typeof body.maxMarks !== 'number' ||
-        body.maxMarks <= 0 ||
-        !isValidIsoDate(body.deadline)
+        !isValidMaxMarks(body.maxMarks) ||
+        !isValidIsoDate(body.deadline) ||
+        Math.round(body.maxMarks) < 1
       ) {
         return err('invalid assignment payload', 400);
       }
@@ -275,7 +379,9 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
       if (session.role !== 'student') return err('student role required to submit', 403);
       const assignment = store.getAssignment(submitMatch[1]);
       if (!assignment) return err('assignment not found', 404);
-      if (Date.now() > Date.parse(assignment.deadline)) {
+      const deadlineMs = Date.parse(assignment.deadline);
+      if (!Number.isFinite(deadlineMs)) return err('assignment deadline is invalid', 400);
+      if (Date.now() > deadlineMs) {
         return err('deadline passed, cannot submit', 400);
       }
       const body = await readJson(req);
@@ -302,15 +408,13 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
       const assignment = store.getAssignment(gradeMatch[1]);
       if (!assignment) return err('assignment not found', 404);
       const body = await readJson(req);
-      if (
-        !body ||
-        typeof body.grade !== 'number' ||
-        body.grade < 0 ||
-        body.grade > assignment.maxMarks
-      ) {
+      if (!body || !isValidGrade(body.grade, assignment.maxMarks)) {
         return err(`grade must be between 0 and ${assignment.maxMarks}`, 400);
       }
-      const feedback = typeof body.feedback === 'string' ? body.feedback.slice(0, 2000) : null;
+      const feedback =
+        typeof body.feedback === 'string'
+          ? body.feedback.slice(0, LIMITS.feedbackMax)
+          : null;
       const okUpdate = store.gradeSubmission(
         assignment.id,
         gradeMatch[2],
@@ -333,6 +437,15 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
       if (body.code.length > 100_000) {
         return err('code exceeds 100KB limit', 413);
       }
+      if (body.stdin !== undefined && typeof body.stdin !== 'string') {
+        return err('stdin must be a string', 400);
+      }
+      if (
+        typeof body.stdin === 'string' &&
+        Buffer.byteLength(body.stdin, 'utf8') > MAX_STDIN_BYTES
+      ) {
+        return err(`stdin exceeds ${MAX_STDIN_BYTES} byte limit`, 413);
+      }
       try {
         const result = await executeSnippet(
           {
@@ -346,11 +459,21 @@ export function createAppHandler(store: SubmittrStore, config: ServerConfig) {
         return ok({ result });
       } catch (error) {
         const msg = error instanceof Error ? error.message : 'execution failed';
-        const status = msg.includes('disabled') ? 503 : 400;
+        const status = msg.includes('disabled') ? 503 : msg.includes('limit') ? 413 : 400;
         return err(msg, status);
       }
     }
 
     return err('not found', 404);
+  }
+
+  return async function handleRequest(req: Request): Promise<Response> {
+    try {
+      return await route(req);
+    } catch (error) {
+      if (error instanceof HttpError) return err(error.message, error.status);
+      console.error('unhandled request error:', error instanceof Error ? error.message : error);
+      return err('internal server error', 500);
+    }
   };
 }

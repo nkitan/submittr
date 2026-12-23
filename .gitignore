@@ -13,10 +13,15 @@ data/
 # Environment & secrets
 .env
 .env.*
+auth.env
 *.pem
 *.key
 *.secret
 credentials.json
+
+# Local legacy service state (never commit)
+/authenticatr/
+/databasr/
 
 # IDE & OS
 .idea/
